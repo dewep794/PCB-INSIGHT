@@ -8,6 +8,7 @@ import html
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import numpy as np
 from PIL import Image
 from ultralytics import YOLO
 
@@ -386,12 +387,15 @@ for key, value in DEFAULTS.items():
 # 4. MODEL LOADING + DETECTION
 # =========================================================
 
+# Prefer the clean-data fine-tuned model stored inside this project.
+# Keep the original model paths as fallbacks; no existing weights are changed.
+PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_CANDIDATES = [
-    Path(__file__).resolve().parent / "runs" / "pcb_yolov8n_clean_v3" / "weights" / "best.pt",
+    PROJECT_DIR / "runs" / "pcb_yolov8n_clean_v3" / "weights" / "best.pt",
     Path.home() / "runs" / "detect" / "outputs" / "pcb_yolov8n" / "weights" / "best.pt",
-    Path("runs") / "detect" / "outputs" / "pcb_yolov8n" / "weights" / "best.pt",
-    Path("models") / "best.pt",
-    Path("best.pt")
+    PROJECT_DIR / "runs" / "detect" / "outputs" / "pcb_yolov8n" / "weights" / "best.pt",
+    PROJECT_DIR / "models" / "best.pt",
+    PROJECT_DIR / "best.pt"
 ]
 
 existing_default = next(
@@ -497,6 +501,55 @@ def image_to_png_bytes(image):
     buffer = BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+
+def compose_annotation_image(base_image, canvas_image_data, canvas_background):
+    """Overlay only manual canvas strokes on the YOLO-annotated PCB.
+
+    Streamlit Drawable Canvas may return transparent pixels or an opaque
+    canvas containing the supplied background. Comparing the returned RGB
+    pixels with the exact displayed background handles both cases. Alpha is
+    also applied so transparent canvas pixels can never paint black over the
+    PCB image.
+    """
+    base_rgb = base_image.convert("RGB")
+    background_rgb_image = canvas_background.convert("RGB")
+
+    if canvas_image_data is None:
+        return base_rgb.copy()
+
+    canvas_array = np.asarray(canvas_image_data).astype(np.uint8)
+    if canvas_array.ndim != 3 or canvas_array.shape[2] not in (3, 4):
+        raise ValueError("The annotation canvas returned an unexpected image format.")
+
+    canvas_layer = Image.fromarray(canvas_array, mode="RGBA" if canvas_array.shape[2] == 4 else "RGB")
+    if canvas_layer.size != background_rgb_image.size:
+        canvas_layer = canvas_layer.resize(
+            background_rgb_image.size, Image.Resampling.LANCZOS
+        )
+
+    layer_array = np.asarray(canvas_layer.convert("RGBA")).astype(np.uint8)
+    layer_rgb = layer_array[:, :, :3].astype(np.int16)
+    alpha = layer_array[:, :, 3].astype(np.float32) / 255.0
+    background_array = np.asarray(background_rgb_image).astype(np.int16)
+
+    # Identify pixels changed by the user's drawing, not the PCB background.
+    difference = np.max(np.abs(layer_rgb - background_array), axis=2)
+    difference_mask = np.clip((difference - 8) * 8, 0, 255).astype(np.float32) / 255.0
+    drawing_mask = (difference_mask * alpha * 255).astype(np.uint8)
+
+    if not np.any(drawing_mask):
+        return base_rgb.copy()
+
+    drawing_rgb = Image.fromarray(layer_rgb.clip(0, 255).astype(np.uint8), mode="RGB")
+    drawing_rgb = drawing_rgb.resize(base_rgb.size, Image.Resampling.LANCZOS)
+    mask_image = Image.fromarray(drawing_mask, mode="L").resize(
+        base_rgb.size, Image.Resampling.LANCZOS
+    )
+
+    return Image.composite(drawing_rgb, base_rgb, mask_image).convert("RGB")
+
 # =========================================================
 # 5. PDF REPORT
 # =========================================================
@@ -913,7 +966,7 @@ with st.sidebar:
         max_value=0.95,
         value=0.40,
         step=0.05,
-        help="Higher values filter out lower-confidence predictions."
+        help="Default 0.40 is the threshold selected during validation; adjust it when needed."
     )
 
     st.divider()
@@ -1072,7 +1125,10 @@ with tab_inspect:
                             detections
                         )
 
-                    st.success("Inspection completed.")
+                    if hasattr(st, "toast"):
+                        st.toast("Inspection completed successfully.", icon="✅")
+                    else:
+                        st.success("Inspection completed.")
                     st.rerun()
 
         except Exception as exc:
@@ -1180,9 +1236,10 @@ with tab_batch:
 
             st.session_state.batch_results = batch_records
 
-            st.success(
-                f"Completed {len(batch_records)} image(s)."
-            )
+            if hasattr(st, "toast"):
+                st.toast(f"Batch inspection completed: {len(batch_records)} image(s).", icon="✅")
+            else:
+                st.success(f"Completed {len(batch_records)} image(s).")
 
     if st.session_state.batch_results:
 
@@ -1345,13 +1402,17 @@ with tab_history:
             key="history_download"
         )
 
-        if st.button(
-            "Clear inspection history",
-            key="clear_history"
-        ):
-
-            st.session_state.history = []
-            st.rerun()
+        with st.popover("Clear inspection history"):
+            st.warning("This clears the inspection history for the current session.")
+            if st.button(
+                "Yes, clear history",
+                type="primary",
+                key="confirm_clear_history"
+            ):
+                st.session_state.history = []
+                if hasattr(st, "toast"):
+                    st.toast("Inspection history cleared.", icon="🧹")
+                st.rerun()
 
     else:
 
@@ -1420,7 +1481,10 @@ with tab_workspace:
                     )
                 })
 
-                st.success("Note added to this session.")
+                if hasattr(st, "toast"):
+                    st.toast("Sticky note added.", icon="📝")
+                else:
+                    st.success("Note added to this session.")
 
             else:
 
@@ -1588,7 +1652,6 @@ with tab_workspace:
                 drawing_mode=drawing_mode,
                 key=f"pcb_canvas_{st.session_state.canvas_version}",
                 return_image_data=True,
-                
             )
 
             annotation_note = st.text_area(
@@ -1611,28 +1674,25 @@ with tab_workspace:
                     key="save_annotation"
                 ):
 
-                    if canvas_result.image_data is not None:
-
-                        canvas_array = canvas_result.image_data.astype(
-                            "uint8"
+                    try:
+                        final_image = compose_annotation_image(
+                            base_image=record["annotated"],
+                            canvas_image_data=canvas_result.image_data,
+                            canvas_background=canvas_background
                         )
 
-                        canvas_image = Image.fromarray(
-                            canvas_array,
-                            mode="RGBA"
-                        ).convert("RGB")
-
-                        canvas_image = canvas_image.resize(
-                            record["annotated"].size
-                        )
-
+                        saved_png = image_to_png_bytes(final_image)
                         st.session_state.saved_annotations[
                             record["filename"]
-                        ] = image_to_png_bytes(canvas_image)
+                        ] = saved_png
 
-                        st.success(
-                            "Annotated image saved for this session."
+                        st.toast(
+                            "Annotated PCB image saved successfully.",
+                            icon="✅"
                         )
+
+                    except Exception as exc:
+                        st.error(f"Could not save the annotation: {exc}")
 
             with reset_col:
 
@@ -1649,13 +1709,24 @@ with tab_workspace:
             )
 
             if saved:
+                st.markdown("#### Saved annotation preview")
+                try:
+                    saved_preview = Image.open(BytesIO(saved)).convert("RGB")
+                    st.image(
+                        saved_preview,
+                        caption="This is the exact image that will be downloaded.",
+                        use_container_width=True
+                    )
+                except Exception as exc:
+                    st.error(f"Could not display the saved preview: {exc}")
 
                 st.download_button(
                     "Download annotated PCB image",
                     data=saved,
                     file_name=f"{Path(record['filename']).stem}_annotated.png",
                     mime="image/png",
-                    key="download_annotation"
+                    key="download_annotation",
+                    type="primary"
                 )
 
 
