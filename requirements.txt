@@ -1,0 +1,8 @@
+streamlit
+ultralytics
+pandas
+numpy
+Pillow
+plotly
+streamlit-drawable-canvas
+reportlab
